@@ -1,4 +1,4 @@
-// Admin views: Settings, Roles, Caterer Chat (rule-based answers from live data).
+// Admin views: Settings, Roles, Caterer Chat (Groq AI when a key is set in Settings, otherwise rule-based answers from live data).
 import React, { useState } from 'react';
 import {
   fmtPKR, fmtDate, todayISO, menuById, dishById, clientById, eventById,
@@ -120,6 +120,34 @@ export function Roles({ role }) {
 }
 
 // ---------------------------------------------------------------- Caterer Chat
+// Groq first (owner's key from Settings, stored in this browser only, never in
+// code), local rules as fallback. The key is never sent to our own server.
+async function askGroq(s, q) {
+  const key = (s.settings.groqApiKey || '').trim();
+  if (!key) return null;
+  const t = seasonTotals(s);
+  const owed = s.events.map((ev) => ({ ev, out: eventOutstanding(s, ev) })).filter((x) => x.out > 0).sort((a, b) => b.out - a.out).slice(0, 3)
+    .map((x) => `${clientById(s, x.ev.clientId)?.name} — ${x.ev.title} ${fmtDate(x.ev.date)}: ${fmtPKR(x.out)}`).join('; ') || 'none';
+  const low = s.stock.filter((x) => x.onHand <= x.threshold).map((x) => `${x.name} ${x.onHand}${x.unit}`).join(', ') || 'none';
+  const sys = [
+    `You are Caterer Chat for ${s.settings.shopName} (Multan caterers). Answer in English, briefly, ONLY from these live figures — never invent numbers.`,
+    `Season: quoted ${fmtPKR(t.quoted)}, collected ${fmtPKR(t.collected)}, outstanding ${fmtPKR(t.outstanding)}, cost ${fmtPKR(t.cost)}, profit ${fmtPKR(t.profit)}.`,
+    `Outstanding (top 3): ${owed}.`,
+    `Low stock: ${low}.`,
+    `If the question is outside this data, say so and suggest what to ask instead.`,
+  ].join('\n');
+  try {
+    const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'Authorization': `Bearer ${key}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: 'openai/gpt-oss-120b', temperature: 0.2, max_tokens: 400, messages: [{ role: 'system', content: sys }, { role: 'user', content: q }] }),
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    return data?.choices?.[0]?.message?.content?.trim() || null;
+  } catch { return null; }
+}
+
 function answerQuestion(s, q) {
   const t = seasonTotals(s);
   const text = q.toLowerCase();
@@ -162,12 +190,15 @@ export function Chat({ s }) {
     { from: 'bot', text: 'Assalam-o-alaikum — I am Caterer Chat. I answer from live app data with real figures, never invented numbers. Ask me about degs, balances, profit, dispatches or stock.' },
   ]);
   const [input, setInput] = useState('');
-  const send = (e) => {
+  const send = async (e) => {
     e.preventDefault();
     const q = input.trim();
     if (!q) return;
-    setMsgs((m) => [...m, { from: 'user', text: q }, { from: 'bot', text: answerQuestion(s, q) }]);
     setInput('');
+    setMsgs((m) => [...m, { from: 'user', text: q }, { from: 'bot', text: 'Thinking…' }]);
+    const ai = await askGroq(s, q);
+    const ans = ai || answerQuestion(s, q);
+    setMsgs((m) => [...m.slice(0, -1), { from: 'bot', text: ans }]);
   };
   return (
     <div className="space-y-4">
@@ -187,7 +218,7 @@ export function Chat({ s }) {
       </Card>
       <p className="text-xs text-[#8a7f74]">
         {s.settings.groqApiKey
-          ? 'Groq API key is set in Settings — in production this chat calls Groq with live data. This build answers from local rules using the same live figures.'
+          ? 'Groq is connected (openai/gpt-oss-120b) — answers come from Groq using live figures. If Groq fails, answers fall back to local rules. The key stays in this browser only.'
           : 'No Groq API key is set — answers come from local rules over live app data. Add your key in Settings (console.groq.com/keys) to enable AI answers. The key is never shown once saved.'}
       </p>
     </div>
